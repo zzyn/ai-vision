@@ -1,0 +1,109 @@
+name: Drill 678
+on:
+  push:
+    branches: ['drill/678*']
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  drill:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: v0.8.1, source: v0.8.1}
+          - {name: v0.8.0, source: v0.8.0}
+          - {name: v0.7.1, source: v0.7.1}
+          - {name: v0.8.0 through v0.8.1, source: v0.8.0, through: v0.8.1}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      FROZEN_SHA: 98d854519ea0b882eb9380e21fc70e3108ba779f
+      FROZEN_RUN: '52639527297'
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - uses: actions/setup-go@v5
+        with: {go-version-file: aivision-cli/go.mod, cache: false}
+      - name: Identify the code under test
+        run: |
+          mkdir -p "$RUNNER_TEMP/evidence"
+          export GIT_INDEX_FILE="$RUNNER_TEMP/index"
+          git read-tree HEAD
+          git rm -q --cached .github/workflows/drill-678.yml
+          {
+            date -u +%FT%TZ; echo "feature tree $(git write-tree)"
+            uname -srm; docker version --format 'Docker {{.Server.Version}} {{.Server.Os}}/{{.Server.Arch}}'
+            df -h /
+          } | tee "$RUNNER_TEMP/evidence/host.txt"
+      - name: Unit contracts
+        run: |
+          python3 -m pip install -q PyYAML==6.0.3
+          go test deploy/all-in-one/main.go deploy/all-in-one/main_test.go
+          python3 -m unittest discover -s deploy/all-in-one
+          python3 -m unittest discover -s scripts/ci -p 'test_release_personal.py'
+      - name: Download the frozen official candidate inputs
+        env: {GH_TOKEN: '${{ github.token }}'}
+        run: |
+          gh run download "$FROZEN_RUN" -R antgroup/ai-vision -n release-base-acceptance-1 -D "$RUNNER_TEMP/base-acceptance"
+          gh run download "$FROZEN_RUN" -R antgroup/ai-vision -n release-base-assets-1 -D "$RUNNER_TEMP/base-assets"
+      - name: Build the seekdb 1.4.1 candidate with the repository tools
+        run: |
+          set -euo pipefail
+          git clone -q --filter=blob:none https://github.com/antgroup/ai-vision.git "$RUNNER_TEMP/frozen"
+          git -C "$RUNNER_TEMP/frozen" checkout -q "$FROZEN_SHA"
+          rm -rf "$RUNNER_TEMP/frozen/deploy/all-in-one"
+          cp -a deploy/all-in-one "$RUNNER_TEMP/frozen/deploy/all-in-one"
+          python3 "$RUNNER_TEMP/frozen/deploy/all-in-one/build_candidate.py" --architecture amd64 \
+            --daily-assets "$RUNNER_TEMP/base-assets" --acceptance "$RUNNER_TEMP/base-acceptance/candidate-acceptance.json" \
+            --output "$RUNNER_TEMP/personal-assets" > "$RUNNER_TEMP/build.log" 2>&1 || { tail -60 "$RUNNER_TEMP/build.log"; exit 1; }
+          tail -20 "$RUNNER_TEMP/build.log"
+          cp "$RUNNER_TEMP/personal-assets/all-in-one-manifest.json" "$RUNNER_TEMP/evidence/target-manifest.json"
+      - name: Fresh installation smoke
+        if: matrix.name == 'v0.8.1'
+        run: |
+          cd "$RUNNER_TEMP/frozen"
+          python3 deploy/all-in-one/smoke.py --directory "$RUNNER_TEMP/personal-assets" --architecture amd64 \
+            --build-id "$(jq -r .source_candidate.build_id "$RUNNER_TEMP/personal-assets/all-in-one-manifest.json")" \
+            --receipt "$RUNNER_TEMP/evidence/fresh-install.json" 2>&1 | tee "$RUNNER_TEMP/evidence/fresh-install.log"
+          exit "${PIPESTATUS[0]}"
+      - name: Upgrade drill
+        run: |
+          set -euo pipefail
+          options=()
+          if [ -n "${{ matrix.through }}" ]; then
+            mkdir "$RUNNER_TEMP/through"
+            python3 -c 'import sys; sys.path.insert(0, "deploy/all-in-one"); from pathlib import Path; import upgrade_smoke
+          upgrade_smoke.fetch_source(Path(sys.argv[1]), sys.argv[2], "amd64")' "$RUNNER_TEMP/through" "${{ matrix.through }}"
+            options+=(--through-dir "$RUNNER_TEMP/through")
+          fi
+          python3 -u deploy/all-in-one/upgrade_smoke.py --source-tag "${{ matrix.source }}" \
+            --target-dir "$RUNNER_TEMP/personal-assets" --architecture amd64 \
+            --receipt "$RUNNER_TEMP/evidence/receipt.json" --evidence "$RUNNER_TEMP/evidence/evidence.jsonl" "${options[@]}" \
+            2>&1 | tee "$RUNNER_TEMP/evidence/drill.log"
+          docker image ls --format '{{.Repository}}:{{.Tag}} {{.ID}}' aiv-all-in-one | tee "$RUNNER_TEMP/evidence/image-tags.txt"
+      - name: Diagnose a failure
+        if: failure()
+        run: |
+          docker ps -a --no-trunc --format '{{.Names}} {{.Status}}'; docker volume ls; df -h /
+          for name in $(docker ps -a --format '{{.Names}}'); do
+            echo "== $name"; docker logs --tail 60 "$name" 2>&1 | grep -viE 'secret|token|password|cookie|bearer' | cut -c1-300 || true
+          done
+          tail -5 "$RUNNER_TEMP/evidence/evidence.jsonl" || true
+      - name: Check redaction
+        id: redaction
+        if: always()
+        run: |
+          date -u +%FT%TZ >> "$RUNNER_TEMP/evidence/host.txt"
+          ! grep -rniE 'password|bearer|"key": *"[^o]|sk-[a-z0-9]{8}|PRIVATE KEY|secret' "$RUNNER_TEMP/evidence"
+          cat "$RUNNER_TEMP/evidence/evidence.jsonl"
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.redaction.outcome == 'success'
+        with:
+          name: evidence-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/evidence
