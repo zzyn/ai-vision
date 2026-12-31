@@ -1,0 +1,78 @@
+name: Drill 677
+on:
+  push:
+    branches: ['drill/677*']
+permissions:
+  contents: read
+concurrency:
+  group: drill-677-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version-file: aivision-cli/go.mod, cache: false }
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - working-directory: aivision-cli
+        run: |
+          set -euo pipefail
+          make test
+          make native-test
+  drill:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { scenario: cli-replacement, flags: '' }
+          - { scenario: interrupted, flags: '--interrupt' }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version-file: aivision-cli/go.mod, cache: false }
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - name: Host and checkout
+        run: |
+          date -u +%FT%TZ; uname -srm; . /etc/os-release; echo "$PRETTY_NAME"; free -m; df -h /
+          docker version --format '{{.Server.Version}} {{.Server.Os}}/{{.Server.Arch}}'
+          echo "commit $GITHUB_SHA tree $(git rev-parse 'HEAD^{tree}')"
+          # The feature tree is this checkout without the drill workflow.
+          git rm -q --cached .github/workflows/drill-677.yml; echo "feature tree $(git write-tree)"; git reset -q
+      - name: Build the target CLI
+        working-directory: aivision-cli
+        env: { CGO_ENABLED: '0' }
+        run: make build && ./aiv --version && sha256sum aiv
+      - name: Download the published releases
+        run: |
+          set -euo pipefail
+          for v in v0.7.1 v0.8.1; do
+            mkdir -p "$RUNNER_TEMP/$v"; cd "$RUNNER_TEMP/$v"
+            for f in SHA256SUMS release-manifest.json release-images.vars.yaml aiv-linux-x64.tar.gz; do
+              curl -fsSLO --retry 3 "https://github.com/antgroup/ai-vision/releases/download/$v/$f"; done
+            sha256sum -c --ignore-missing SHA256SUMS
+          done
+      - name: Drill
+        run: |
+          python3 deploy/tests/docker_upgrade_smoke.py --baseline-dir "$RUNNER_TEMP/v0.7.1" \
+            --target-dir "$RUNNER_TEMP/v0.8.1" --target-cli aivision-cli/aiv ${{ matrix.flags }} --out "$RUNNER_TEMP/evidence"
+      - if: always()
+        name: Redaction check
+        run: |
+          cd "$RUNNER_TEMP/evidence"
+          if grep -rlE 'sk-aiv-[A-Za-z0-9]|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.|(PASSWORD|SECRET|TOKEN)["=: ]+[A-Za-z0-9]{16}|Ci-9[0-9a-f]{8}|root@aivision:[^[]' .; then exit 1; fi
+          ls -la
+      - if: failure()
+        name: Failed step logs
+        run: cd "$RUNNER_TEMP/evidence" && for f in $(ls -t *.log | head -14); do echo "=== $f"; tail -40 "$f"; done
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: drill-677-${{ matrix.scenario }}
+          path: ${{ runner.temp }}/evidence
+          retention-days: 90
